@@ -303,3 +303,75 @@ def test_restore_of_a_trimmed_window_then_one_row_round_matches_skipped_fresh_pa
     # and the round after that (another single row) still lands in order
     nxt = model.forward_hidden(block, mx.random.normal((1, 1, 2 * 32)), dcache, logits_start=1)
     assert nxt.shape == (1, 3, 32) and all(c.offset == n + 1 for c in dcache)
+
+
+def test_fresh_prefill_capture_guard(monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+
+    from mlx_dspark import generate as g
+
+    class ReachedPrefill(Exception):
+        pass
+
+    target = SimpleNamespace(reset_spec=lambda: None)
+    monkeypatch.setattr(g, "_make_target_cache", lambda target: [])
+    monkeypatch.setattr(g, "_target_chunk", lambda target: 8)
+    monkeypatch.setattr(g, "eos_token_ids", lambda tokenizer: [])
+    monkeypatch.setattr(g, "_Streamer", lambda *args: None)
+    seen = []
+
+    def probe(*args, **kwargs):
+        seen.append(kwargs["keep_ctx"])
+        raise ReachedPrefill
+
+    monkeypatch.setattr(g, "_prefill_tapped", probe)
+    for layers, kwargs, expected in [
+        (["sliding_attention"], {}, 7),
+        (["full_attention"], {}, None),
+        (["sliding_attention", "full_attention"], {}, None),
+        ([], {}, None),
+        (["sliding_attention"], {"cache": [], "reuse_len": 8}, None),
+        (["sliding_attention"], {"cache": [], "ctx_caches": []}, None),
+        (["sliding_attention"], {"on_prefill": lambda *args: None}, None),
+        (["sliding_attention"], {"prefill_marks": [8]}, None),
+    ]:
+        cfg = SimpleNamespace(target_layer_ids=[0], block_size=4, mask_token_id=3,
+                              layer_types=layers, sliding_window=8)
+        drafter = SimpleNamespace(config=cfg, embed_tokens=True, make_cache=list)
+        with pytest.raises(ReachedPrefill):
+            g.dflash_generate(target, None, drafter, prompt_ids=list(range(32)), **kwargs)
+        assert seen[-1] == expected
+
+
+def test_prefill_skips_only_complete_old_chunks(monkeypatch):
+    from mlx_dspark import generate as g
+
+    class Target:
+        def __init__(self):
+            self.calls = []
+
+        def prefill(self, ids, cache, tap, **kwargs):
+            self.calls.append((ids.tolist()[0], tap, kwargs["want_logits"]))
+            return mx.zeros((1, 1, 4)), ids[..., None] if tap is not None else None
+
+    monkeypatch.setattr(g.mx, "clear_cache", lambda: None)
+    for n in (7, 8, 15, 16, 17, 23, 24, 25):
+        target = Target()
+        captured = []
+
+        class Acc:
+            def update_context(self, fused, ctx_offset, ctx_caches, captured=captured):
+                captured.append((ctx_offset, fused.reshape(-1).tolist()))
+
+        g._prefill_tapped(target, list(range(n)), [], [0], drafter=Acc(),
+                          chunk=8, keep_ctx=7)
+        dropped = max(0, (n - 7) // 8) * 8
+        assert [v for _, rows in captured for v in rows] == list(range(dropped, n))
+        assert captured[0][0] == dropped
+        assert [v for rows, _, _ in target.calls for v in rows] == list(range(n))
+        assert [flag for _, _, flag in target.calls] == (
+            [False] * (len(target.calls) - 1) + [True])
+        assert all((tap is None) == (rows[-1] < dropped)
+                   for rows, tap, _ in target.calls)
