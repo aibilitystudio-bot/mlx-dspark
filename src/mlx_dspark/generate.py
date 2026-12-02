@@ -877,8 +877,12 @@ def dflash_generate(
         if on_prefill is not None:
             on_prefill(cache, ctx_caches, pos)
 
+    fast_keep = keep_ctx if reuse_len == 0 and ctx_caches is None and on_prefill is None and not prefill_marks else None
+    if fast_keep is not None:
+        chunk = _target_chunk(target_model)
+        trimmed["dropped"] = max(0, (len(suffix)-fast_keep)//chunk)*chunk
     logits, _ = _prefill_tapped(
-        target_model, suffix, cache, tap, drafter=_Acc, ctx_offset=reuse_len,
+        target_model, suffix, cache, tap, drafter=_Acc, ctx_offset=reuse_len, keep_ctx=fast_keep,
         marks=prefill_marks, on_mark=_mark if on_prefill is not None else None,
         on_chunk=on_prefill_chunk)
     if on_prefill is not None:
@@ -1268,7 +1272,7 @@ def _prefill_plain(target, ids: list[int], cache, chunk: int | None = None,
 
 def _prefill_tapped(target, ids: list[int], cache, tap, drafter=None, ctx_caches=None,
                     ctx_offset: int = 0, chunk: int | None = None,
-                    marks=None, on_mark=None, on_chunk=None):
+                    marks=None, on_mark=None, on_chunk=None, keep_ctx=None):
     """Chunked prefill with the hidden-state tap. When ``drafter`` is given, each chunk's
     fused states feed the drafter context immediately (so a long prompt's fused activations
     never all materialize at once); returns (last logits, last chunk's fused). Without a
@@ -1288,10 +1292,13 @@ def _prefill_tapped(target, ids: list[int], cache, tap, drafter=None, ctx_caches
             end = min([end] + [s for s in stops if i < s < end])
             piece = ids[i:end]
             last = end == len(ids)
-            logits, fused = target.prefill(mx.array([piece]), cache, tap,
+            capture = keep_ctx is None or end > len(ids) - keep_ctx
+            logits, fused = target.prefill(mx.array([piece]), cache, tap if capture else None,
                                            want_logits=last,
                                            head_last_row=PREFILL_LAST_ROW_HEAD)
-            if drafter is not None:
+            if not capture:
+                pass
+            elif drafter is not None:
                 drafter.update_context(fused, ctx_offset=pos, ctx_caches=ctx_caches)
             else:
                 parts.append(fused)
@@ -1300,7 +1307,7 @@ def _prefill_tapped(target, ids: list[int], cache, tap, drafter=None, ctx_caches
                 # the tap only reaches the tapped layers, so the caches (not `fused`) are
                 # what force the rest of the forward and keep the graph from growing
                 mx.eval(_cache_arrays(cache),
-                        [c.k for c in ctx_caches] if ctx_caches else fused)
+                        [c.k for c in ctx_caches] if ctx_caches else ([fused] if fused is not None else []))
                 if len(ids) > chunk or end - i >= PREFILL_CLEAR_ROWS:
                     mx.clear_cache()
                 if on_chunk is not None:
